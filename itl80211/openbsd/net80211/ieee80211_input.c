@@ -442,7 +442,13 @@ ieee80211_inputm(struct _ifnet *ifp, mbuf_t m, struct ieee80211_node *ni,
     }
     if (ic->ic_state > IEEE80211_S_SCAN) {
         ni->ni_rssi = rxi->rxi_rssi;
-        ni->ni_rstamp = rxi->rxi_tstamp;
+        /*
+         * -itlwmps (local patch): for the BSS, ni_rstamp is the last beacon's arrival time (set in
+         * ieee80211_recv_probe_resp); iwx gives it to the firmware as the DTIM beacon time, so a data
+         * frame received between that beacon and the MAC context update must not replace it.
+         */
+        if (!(ic->ic_bcn_timing_only && ni == ic->ic_bss))
+            ni->ni_rstamp = rxi->rxi_tstamp;
         ni->ni_inact = 0;
         
         if (ic->ic_state == IEEE80211_S_RUN && ic->ic_bgscan_start) {

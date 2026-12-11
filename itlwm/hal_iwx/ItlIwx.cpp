@@ -18370,7 +18370,12 @@ iwx_mac_ctxt_cmd_fill_sta(struct iwx_softc *sc, struct iwx_node *in,
     sta->dtim_interval = htole32(ni->ni_intval * ni->ni_dtimperiod);
     sta->dtim_reciprocal = htole32(iwx_reciprocal(sta->dtim_interval));
     sta->listen_interval = htole32(10);
-    sta->assoc_id = htole32(ni->ni_associd);
+    /*
+     * -itlwmps (local patch): net80211 keeps the AID as received, with the two top bits (0xc000) set. The firmware
+     * looks up the station's bit in the beacon's TIM by this ID, so a dozing station never saw that the AP held
+     * frames for it. Linux passes the bare AID (mac80211 masks BIT(14)|BIT(15)).
+     */
+    sta->assoc_id = htole32(itlwmPsBoot ? IEEE80211_AID(ni->ni_associd) : ni->ni_associd);
     sta->assoc_beacon_arrive_time = htole32(ni->ni_rstamp);
 }
 
