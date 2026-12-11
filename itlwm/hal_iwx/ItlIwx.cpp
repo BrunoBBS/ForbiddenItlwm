@@ -8385,13 +8385,54 @@ static void itlwmCountNotif(uint16_t code)
     itlwmNotifOverflow++;
 }
 
-static inline void itlwmCountFrame(uint8_t fc0)
+static uint32_t itlwmRxCrcBad, itlwmDNull, itlwmDGroup, itlwmDToUs, itlwmDUcastOther, itlwmDFromBss, itlwmDRetry,
+    itlwmDProt, itlwmDAmsdu, itlwmDSrcOverflow;
+static struct { uint8_t ta[6], sa[6]; uint8_t grp; uint32_t n; } itlwmDSrc[12];
+
+static void itlwmCountFrame(struct ieee80211com *ic, const uint8_t *f, uint32_t len, bool amsdu)
 {
+    const uint8_t fc0 = f[0];
     itlwmRxType[(fc0 >> 2) & 3]++;
     if ((fc0 & 0xfc) == 0x80)
         itlwmRxBeacon++;
     else if ((fc0 & 0xfc) == 0x50)
         itlwmRxProbeResp++;
+    if (((fc0 >> 2) & 3) != 2 || len < 24)
+        return;
+    // Data frame: what is it, and who sent it (transmitter = addr2; source = addr3 when coming from the DS).
+    const uint8_t fc1 = f[1], *a1 = f + 4, *a2 = f + 10, *a3 = f + 16;
+    if (fc0 & 0x40)
+        itlwmDNull++;
+    if (fc1 & 0x08)
+        itlwmDRetry++;
+    if (fc1 & 0x40)
+        itlwmDProt++;
+    if (amsdu)
+        itlwmDAmsdu++;
+    const uint8_t grp = a1[0] & 1;
+    if (grp)
+        itlwmDGroup++;
+    else if (!memcmp(a1, ic->ic_myaddr, 6))
+        itlwmDToUs++;
+    else
+        itlwmDUcastOther++;
+    if (ic->ic_bss && !memcmp(a2, ic->ic_bss->ni_bssid, 6))
+        itlwmDFromBss++;
+    const uint8_t *sa = (fc1 & 0x02) ? a3 : a2;
+    for (size_t i = 0; i < nitems(itlwmDSrc); i++) {
+        if (itlwmDSrc[i].n == 0) {
+            memcpy(itlwmDSrc[i].ta, a2, 6);
+            memcpy(itlwmDSrc[i].sa, sa, 6);
+            itlwmDSrc[i].grp = grp;
+            itlwmDSrc[i].n = 1;
+            return;
+        }
+        if (itlwmDSrc[i].grp == grp && !memcmp(itlwmDSrc[i].ta, a2, 6) && !memcmp(itlwmDSrc[i].sa, sa, 6)) {
+            itlwmDSrc[i].n++;
+            return;
+        }
+    }
+    itlwmDSrcOverflow++;
 }
 
 static IOReturn itlwmStatsFormat(OSObject *, void *a0, void *a1, void *, void *)
@@ -8420,7 +8461,17 @@ static IOReturn itlwmStatsFormat(OSObject *, void *a0, void *a1, void *, void *)
         }
     }
     if (len > 0 && (size_t)len < sz)
-        len += snprintf(buf + len, sz - len, "fw_sta(last MAC ctxt): %s\nnotif:", itlwmStaDesc);
+        len += snprintf(buf + len, sz - len,
+            "data: null=%u group=%u to_us=%u ucast_other=%u from_bss=%u retry=%u prot=%u amsdu=%u | crc_bad=%u\nsrc(ta>sa grp:n):",
+            itlwmDNull, itlwmDGroup, itlwmDToUs, itlwmDUcastOther, itlwmDFromBss, itlwmDRetry, itlwmDProt, itlwmDAmsdu,
+            itlwmRxCrcBad);
+    for (size_t i = 0; i < nitems(itlwmDSrc) && itlwmDSrc[i].n && len > 0 && (size_t)len < sz; i++)
+        len += snprintf(buf + len, sz - len, " %02x:%02x:%02x>%02x:%02x:%02x %u:%u",
+            itlwmDSrc[i].ta[3], itlwmDSrc[i].ta[4], itlwmDSrc[i].ta[5], itlwmDSrc[i].sa[3], itlwmDSrc[i].sa[4],
+            itlwmDSrc[i].sa[5], itlwmDSrc[i].grp, itlwmDSrc[i].n);
+    if (len > 0 && (size_t)len < sz)
+        len += snprintf(buf + len, sz - len, "%s\nfw_sta(last MAC ctxt): %s\nnotif:",
+            itlwmDSrcOverflow ? " (table full)" : "", itlwmStaDesc);
     for (size_t i = 0; i < nitems(itlwmNotif) && itlwmNotif[i].n && len > 0 && (size_t)len < sz; i++)
         len += snprintf(buf + len, sz - len, " 0x%04x:%u", itlwmNotif[i].code, itlwmNotif[i].n);
     if (len > 0 && (size_t)len < sz)
@@ -8435,6 +8486,9 @@ static void itlwmStatsReset()
     memset(itlwmRxType, 0, sizeof(itlwmRxType));
     itlwmBmissN = itlwmBmissMaxSinceRx = 0;
     itlwmPsCmds = itlwmMacCmds = 0;
+    itlwmRxCrcBad = itlwmDNull = itlwmDGroup = itlwmDToUs = itlwmDUcastOther = itlwmDFromBss = itlwmDRetry = 0;
+    itlwmDProt = itlwmDAmsdu = itlwmDSrcOverflow = 0;
+    memset(itlwmDSrc, 0, sizeof(itlwmDSrc));
     itlwmStatsSinceUS = awdlUptimeUS();
 }
 
@@ -13653,6 +13707,8 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     }
     if (!(desc->status & htole16(IWX_RX_MPDU_RES_STATUS_CRC_OK)) ||
         !(desc->status & htole16(IWX_RX_MPDU_RES_STATUS_OVERRUN_OK))) {
+        if (itlwmPsBoot)
+            itlwmRxCrcBad++;
         mbuf_freem(m);
         return; /* drop */
     }
@@ -13698,7 +13754,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     mbuf_pkthdr_setlen(m, len);
     mbuf_setlen(m, len);
     if (itlwmPsBoot && len >= 2)
-        itlwmCountFrame(mtod(m, const uint8_t *)[0]);
+        itlwmCountFrame(ic, mtod(m, const uint8_t *), len, desc->mac_flags2 & IWX_RX_MPDU_MFLG2_AMSDU);
     
     /* Account for padding following the frame header. */
     if (desc->mac_flags2 & IWX_RX_MPDU_MFLG2_PAD) {
