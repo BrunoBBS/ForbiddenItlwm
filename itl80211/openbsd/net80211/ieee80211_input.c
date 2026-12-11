@@ -2021,6 +2021,13 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
         is_new = 1;
     } else
         is_new = 0;
+    /*
+     * -itlwmps (local patch): a probe response has no TIM, so it would set the BSS's DTIM period to 0, and its
+     * arrival time is not a beacon time. iwx builds the MAC context's dtim_time from these fields; Linux
+     * (TIMING_BEACON_ONLY) only syncs on beacons. Keep the beacon's values while associated.
+     */
+    int keep_bss_timing = ic->ic_bcn_timing_only && isprobe &&
+        ic->ic_state == IEEE80211_S_RUN && ni == ic->ic_bss;
     
     ni->ni_chan = &ic->ic_channels[chan];
     
@@ -2035,8 +2042,10 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
     }
     ieee80211_update_he_params(ic, ni, hecap, heopmode, he_mu_edca);
     
-    ni->ni_dtimcount = dtim_count;
-    ni->ni_dtimperiod = dtim_period;
+    if (!keep_bss_timing) {
+        ni->ni_dtimcount = dtim_count;
+        ni->ni_dtimperiod = dtim_period;
+    }
 #ifdef AIRPORT
     ni->ni_age_ts = airport_up_time();
 #endif
@@ -2276,8 +2285,10 @@ ieee80211_recv_probe_resp(struct ieee80211com *ic, mbuf_t m,
             ni->ni_rssi = rxi->rxi_rssi;
     } else
         ni->ni_rssi = rxi->rxi_rssi;
-    ni->ni_rstamp = rxi->rxi_tstamp;
-    memcpy(ni->ni_tstamp, tstamp, sizeof(ni->ni_tstamp));
+    if (!keep_bss_timing) {
+        ni->ni_rstamp = rxi->rxi_tstamp;
+        memcpy(ni->ni_tstamp, tstamp, sizeof(ni->ni_tstamp));
+    }
     ni->ni_intval = bintval;
     ni->ni_capinfo = capinfo;
     ni->ni_erp = erp;

@@ -554,6 +554,8 @@ struct ieee80211com {
 	int			ic_sae_pt_valid;
 	int			ic_sae_pwe_valid;
 	int			ic_wpa3;
+	/* -itlwmps (local patch): once associated, take the BSS's DTIM and beacon timing from beacons only. */
+	int			ic_bcn_timing_only;
 	CTimeout*		ic_rsn_timeout;
 	int			ic_tkip_micfail;
 	u_int64_t		ic_tkip_micfail_last_tsc;

@@ -121,6 +121,12 @@ extern bool itlAWDLDefaults();
 #include <WCLScanDiag.hpp>
 #include <AWDLProbePolicy.hpp>
 #include <AWDLObservation.hpp>
+#include <sys/sysctl.h>
+
+// -itlwmps (local patch): -itlwmps was on the boot-args (GP2 RX timestamps, beacon-only BSS timing, the
+// debug.itlwm_ps / debug.itlwm_stats sysctls). Defined here because ItlIwx::free and iwx_mac_ctxt_task use it.
+static bool itlwmPsBoot;
+static void itlwmPsSysctlTeardown(const void *owner);
 #include <AWDLPeerProbe.hpp>
 #include <AWDLPeerSchedule.hpp>
 #include <AWDLSessionFollow.hpp>
@@ -1269,6 +1275,7 @@ releaseAll()
 void ItlIwx::free()
 {
     XYLog("%s\n", __FUNCTION__);
+    itlwmPsSysctlTeardown(this);
     super::free();
 }
 
@@ -5640,6 +5647,12 @@ iwx_mac_ctxt_task(void *arg)
         splx(s);
         return;
     }
+    // -itlwmps: the first beacon's DTIM is what lets iwx_power_build_cmd turn power save on (Linux order).
+    if (itlwmPsBoot) {
+        err = that->iwx_power_mac_update_mode(sc, in);
+        if (err)
+            XYLog("%s: power update after MAC update failed: %d\n", __FUNCTION__, err);
+    }
     
     if (!isset(sc->sc_enabled_capa, IWX_UCODE_TLV_CAPA_SESSION_PROT_CMD))
         that->iwx_unprotect_session(sc, in);
@@ -8337,9 +8350,175 @@ static uint64_t awdlPeerLastHeardUS;
 static ItlAWDL::ObservedCounts awdlSeen;
 // -itlmccprobe: record what the firmware says about its regulatory domain. Read-only.
 static bool mccProbe;
-// -itlwmps (local patch): see iwx_power_build_cmd and the RX timestamp in iwx_rx_mpdu_mq. Set once at attach.
+// -itlwmps (local patch): see iwx_power_build_cmd and the RX timestamp in iwx_rx_mpdu_mq. Set at attach from the
+// boot-args; with -itlwmps it can then be switched at run time with `sysctl -w debug.itlwm_ps=0|1`.
 static bool itlwmPowerSave;
 static CTimeout *mccProbeTimer;
+
+// -itlwmps diagnostics (local patch). `sysctl debug.itlwm_stats` prints what happened since the previous read
+// (and resets it): interrupts, received frames by type, firmware notifications by command ID, missed-beacon
+// reports, and the beacon timing last given to the firmware next to the latest beacon's. Registered only with -itlwmps.
+static ItlIwx *itlwmPsDrv;
+static bool itlwmPsSysctlOn;
+static IOCommandGate *itlwmPsGate;   // the driver's main command gate, taken at attach (the accessor is protected)
+static struct { uint16_t code; uint32_t n; } itlwmNotif[48];
+static uint32_t itlwmNotifOverflow, itlwmIntrs, itlwmRxType[4], itlwmRxBeacon, itlwmRxProbeResp;
+static uint32_t itlwmBmissN, itlwmBmissMaxSinceRx, itlwmBmissLast[4];
+static uint32_t itlwmPsCmds, itlwmMacCmds;
+static uint64_t itlwmStatsSinceUS;
+static uint32_t itlwmStaDtimTime, itlwmStaDtimIntTU;
+static char itlwmStaDesc[200];
+
+static void itlwmCountNotif(uint16_t code)
+{
+    for (size_t i = 0; i < nitems(itlwmNotif); i++) {
+        if (itlwmNotif[i].n == 0) {
+            itlwmNotif[i].code = code;
+            itlwmNotif[i].n = 1;
+            return;
+        }
+        if (itlwmNotif[i].code == code) {
+            itlwmNotif[i].n++;
+            return;
+        }
+    }
+    itlwmNotifOverflow++;
+}
+
+static inline void itlwmCountFrame(uint8_t fc0)
+{
+    itlwmRxType[(fc0 >> 2) & 3]++;
+    if ((fc0 & 0xfc) == 0x80)
+        itlwmRxBeacon++;
+    else if ((fc0 & 0xfc) == 0x50)
+        itlwmRxProbeResp++;
+}
+
+static IOReturn itlwmStatsFormat(OSObject *, void *a0, void *a1, void *, void *)
+{
+    char *buf = (char *)a0;
+    const size_t sz = (size_t)(uintptr_t)a1;
+    ItlIwx *drv = itlwmPsDrv;
+    const uint64_t now = awdlUptimeUS();
+    int len = snprintf(buf, sz,
+        "ps=%d interval_ms=%llu intr=%u rx_mgmt=%u rx_ctl=%u rx_data=%u bcn=%u prbrsp=%u ps_cmds=%u mac_cmds=%u "
+        "bmiss_notifs=%u bmiss_max_since_rx=%u bmiss_last=%u/%u/%u/%u\n",
+        itlwmPowerSave ? 1 : 0, (now - itlwmStatsSinceUS) / 1000, itlwmIntrs, itlwmRxType[0], itlwmRxType[1],
+        itlwmRxType[2], itlwmRxBeacon, itlwmRxProbeResp, itlwmPsCmds, itlwmMacCmds, itlwmBmissN,
+        itlwmBmissMaxSinceRx, itlwmBmissLast[0], itlwmBmissLast[1], itlwmBmissLast[2], itlwmBmissLast[3]);
+    if (drv && len > 0 && (size_t)len < sz) {
+        struct ieee80211com *ic = &drv->com.sc_ic;
+        struct ieee80211_node *ni = ic->ic_bss;
+        if (ni && ic->ic_state == IEEE80211_S_RUN) {
+            uint32_t phase = 0;
+            const uint32_t per = itlwmStaDtimIntTU * IEEE80211_DUR_TU;
+            if (per)
+                phase = (ni->ni_rstamp + ni->ni_dtimcount * ni->ni_intval * IEEE80211_DUR_TU - itlwmStaDtimTime) % per;
+            len += snprintf(buf + len, sz - len,
+                "bss: rstamp=%u dtimcount=%u dtimperiod=%u bi=%u aid=%u phase_vs_fw_us=%u (of %u)\n",
+                ni->ni_rstamp, ni->ni_dtimcount, ni->ni_dtimperiod, ni->ni_intval, ni->ni_associd, phase, per);
+        }
+    }
+    if (len > 0 && (size_t)len < sz)
+        len += snprintf(buf + len, sz - len, "fw_sta(last MAC ctxt): %s\nnotif:", itlwmStaDesc);
+    for (size_t i = 0; i < nitems(itlwmNotif) && itlwmNotif[i].n && len > 0 && (size_t)len < sz; i++)
+        len += snprintf(buf + len, sz - len, " 0x%04x:%u", itlwmNotif[i].code, itlwmNotif[i].n);
+    if (len > 0 && (size_t)len < sz)
+        snprintf(buf + len, sz - len, "%s\n", itlwmNotifOverflow ? " (table full)" : "");
+    return kIOReturnSuccess;
+}
+
+static void itlwmStatsReset()
+{
+    memset(itlwmNotif, 0, sizeof(itlwmNotif));
+    itlwmNotifOverflow = itlwmIntrs = itlwmRxBeacon = itlwmRxProbeResp = 0;
+    memset(itlwmRxType, 0, sizeof(itlwmRxType));
+    itlwmBmissN = itlwmBmissMaxSinceRx = 0;
+    itlwmPsCmds = itlwmMacCmds = 0;
+    itlwmStatsSinceUS = awdlUptimeUS();
+}
+
+static int itlwmStatsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    const size_t sz = 2048;
+    IOCommandGate *gate = itlwmPsGate;
+    if (!itlwmPsDrv || !gate)
+        return ENXIO;
+    char *buf = (char *)IOMalloc(sz);
+    if (!buf)
+        return ENOMEM;
+    memset(buf, 0, sz);
+    gate->runAction(itlwmStatsFormat, buf, (void *)(uintptr_t)(sz - 1));
+    int err = SYSCTL_OUT(req, buf, sz);
+    if (!err && req->oldptr != USER_ADDR_NULL)
+        gate->runAction([](OSObject *, void *, void *, void *, void *) -> IOReturn {
+            itlwmStatsReset();
+            return kIOReturnSuccess;
+        });
+    IOFree(buf, sz);
+    return err;
+}
+
+static IOReturn itlwmPsApply(OSObject *, void *a0, void *, void *, void *)
+{
+    ItlIwx *that = itlwmPsDrv;
+    if (!that)
+        return kIOReturnNotReady;
+    struct iwx_softc *sc = &that->com;
+    struct ieee80211com *ic = &sc->sc_ic;
+    itlwmPowerSave = a0 != NULL;
+    if (!(sc->sc_flags & IWX_FLAG_SHUTDOWN) && ic->ic_state == IEEE80211_S_RUN &&
+        (sc->sc_flags & IWX_FLAG_STA_ACTIVE) && ic->ic_bss) {
+        int s = splnet();
+        int err = that->iwx_power_mac_update_mode(sc, (struct iwx_node *)ic->ic_bss);
+        splx(s);
+        if (err)
+            return kIOReturnIOError;
+    }
+    return kIOReturnSuccess;
+}
+
+static int itlwmPsSysctl(struct sysctl_oid *oidp, void *arg1, int arg2, struct sysctl_req *req)
+{
+    int v = itlwmPowerSave ? 1 : 0;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (v != 0 && v != 1)
+        return EINVAL;
+    IOCommandGate *gate = itlwmPsGate;
+    if (!itlwmPsDrv || !gate)
+        return ENXIO;
+    return gate->runAction(itlwmPsApply, (void *)(uintptr_t)v) == kIOReturnSuccess ? 0 : EIO;
+}
+
+SYSCTL_PROC(_debug, OID_AUTO, itlwm_ps, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0, itlwmPsSysctl, "I",
+            "itlwm -itlwmps: 802.11 power save (1) or constant awake (0)");
+SYSCTL_PROC(_debug, OID_AUTO, itlwm_stats, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, itlwmStatsSysctl, "A",
+            "itlwm -itlwmps: counters since the previous read");
+
+static void itlwmPsSysctlSetup(ItlIwx *drv, IOCommandGate *gate)
+{
+    if (itlwmPsSysctlOn || !gate)
+        return;
+    itlwmPsGate = gate;
+    itlwmPsDrv = drv;
+    itlwmStatsReset();
+    sysctl_register_oid(&sysctl__debug_itlwm_ps);
+    sysctl_register_oid(&sysctl__debug_itlwm_stats);
+    itlwmPsSysctlOn = true;
+}
+
+static void itlwmPsSysctlTeardown(const void *owner)
+{
+    if (!itlwmPsSysctlOn || itlwmPsDrv != owner)
+        return;
+    sysctl_unregister_oid(&sysctl__debug_itlwm_stats);
+    sysctl_unregister_oid(&sysctl__debug_itlwm_ps);
+    itlwmPsSysctlOn = false;
+    itlwmPsDrv = NULL;
+    itlwmPsGate = NULL;
+}
 // RF-kill release poll. With AIRPORT_VTD, iwx_stop_device turns PCI bus mastering off, so the
 // MSI/MSI-X interrupt for the hardware RF-kill switch turning back OFF is never delivered: the
 // card stays stopped until the interface is cycled by hand (seen with the HP EliteBook airplane
@@ -13518,6 +13697,8 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
     mbuf_setdata(m, (uint8_t*)pktdata + desc_size, len);
     mbuf_pkthdr_setlen(m, len);
     mbuf_setlen(m, len);
+    if (itlwmPsBoot && len >= 2)
+        itlwmCountFrame(mtod(m, const uint8_t *)[0]);
     
     /* Account for padding following the frame header. */
     if (desc->mac_flags2 & IWX_RX_MPDU_MFLG2_PAD) {
@@ -13669,7 +13850,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
          * bss_conf.sync_device_ts = gp2_on_air_rise). The AP's TSF here makes a dozing station
          * wake at the wrong time and miss the TIM, so frames for it wait until it transmits.
          */
-        rxi.rxi_tstamp = itlwmPowerSave ? le32toh(device_timestamp) :
+        rxi.rxi_tstamp = itlwmPsBoot ? le32toh(device_timestamp) :
             (uint32_t)le64toh(desc->v3.tsf_on_air_rise);
     } else {
         rate_n_flags = le32toh(desc->v1.rate_n_flags);
@@ -13681,7 +13862,7 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
          * bss_conf.sync_device_ts = gp2_on_air_rise). The AP's TSF here makes a dozing station
          * wake at the wrong time and miss the TIM, so frames for it wait until it transmits.
          */
-        rxi.rxi_tstamp = itlwmPowerSave ? le32toh(device_timestamp) :
+        rxi.rxi_tstamp = itlwmPsBoot ? le32toh(device_timestamp) :
             (uint32_t)le64toh(desc->v1.tsf_on_air_rise);
     }
     rxi.rxi_chan = chanidx;
@@ -14416,6 +14597,15 @@ iwx_rx_bmiss(struct iwx_softc *sc, struct iwx_rx_packet *pkt,
     
     if (!IWX_NOTIF_FITS(pkt, struct iwx_missed_beacons_notif))     // audit HL05
         return;
+    if (itlwmPsBoot) {
+        itlwmBmissN++;
+        itlwmBmissLast[0] = le32toh(mbn->consec_missed_beacons_since_last_rx);
+        itlwmBmissLast[1] = le32toh(mbn->consec_missed_beacons);
+        itlwmBmissLast[2] = le32toh(mbn->num_expected_beacons);
+        itlwmBmissLast[3] = le32toh(mbn->num_recvd_beacons);
+        if (itlwmBmissLast[0] > itlwmBmissMaxSinceRx)
+            itlwmBmissMaxSinceRx = itlwmBmissLast[0];
+    }
     if ((ic->ic_opmode != IEEE80211_M_STA) ||
         (ic->ic_state != IEEE80211_S_RUN))
         return;
@@ -16403,7 +16593,12 @@ iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
      * the DTIM. Without the flag nothing changes (constant-awake mode, as OpenBSD's iwx). It
      * ignores AWDL: the AirDrop listener may miss frames while the station dozes.
      */
-    if (itlwmPowerSave && ic->ic_opmode == IEEE80211_M_STA) {
+    /*
+     * Only once a beacon has given the DTIM period and the station is associated, i.e. once the MAC context
+     * carries the beacon timing (iwx_mac_ctxt_cmd); iwx_mac_ctxt_task re-sends this after that update.
+     * Linux mac80211 likewise enables power save only after the first beacon following association.
+     */
+    if (itlwmPowerSave && ic->ic_opmode == IEEE80211_M_STA && ni->ni_dtimperiod && ni->ni_associd) {
         cmd->flags |= htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK);
         cmd->rx_data_timeout = htole32(IWX_DEFAULT_PS_RX_DATA_TIMEOUT);
         cmd->tx_data_timeout = htole32(IWX_DEFAULT_PS_TX_DATA_TIMEOUT);
@@ -16425,13 +16620,15 @@ iwx_power_mac_update_mode(struct iwx_softc *sc, struct iwx_node *in)
                            sizeof(cmd), &cmd);
     if (err != 0)
         return err;
+    itlwmPsCmds++;
     
     ba_enable = !!(cmd.flags &
                    htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK));
     {
         char ps[120];
         snprintf(ps, sizeof(ps), "%s flags=0x%04x rx_to=%u tx_to=%u keepalive=%u dtim=%u bi=%u",
-                 ba_enable ? "on" : (itlwmPowerSave ? "requested-but-off" : "off"),
+                 ba_enable ? "on" : !itlwmPowerSave ? "off" :
+                 (!in->in_ni.ni_dtimperiod || !in->in_ni.ni_associd) ? "waiting-for-beacon" : "requested-but-off",
                  le16toh(cmd.flags), le32toh(cmd.rx_data_timeout), le32toh(cmd.tx_data_timeout),
                  le16toh(cmd.keep_alive_seconds), in->in_ni.ni_dtimperiod, in->in_ni.ni_intval);
         if (auto *root = IORegistryEntry::getRegistryRoot())
@@ -18239,6 +18436,16 @@ iwx_mac_ctxt_cmd(struct iwx_softc *sc, struct iwx_node *in, uint32_t action,
     
     if (ni->ni_flags & IEEE80211_NODE_HE) {
         cmd.filter_flags |= htole32(IWX_MAC_FILTER_IN_11AX);
+    }
+    if (itlwmPsBoot && ic->ic_opmode == IEEE80211_M_STA) {
+        itlwmMacCmds++;
+        itlwmStaDtimTime = le32toh(cmd.sta.dtim_time);
+        itlwmStaDtimIntTU = le32toh(cmd.sta.dtim_interval);
+        snprintf(itlwmStaDesc, sizeof(itlwmStaDesc),
+                 "action=%u assoc=%u filter=0x%x dtim_time=%u dtim_tsf=%llu bi=%u dtim_interval=%u aid=%u beacon_arrive=%u",
+                 action, le32toh(cmd.sta.is_assoc), le32toh(cmd.filter_flags), itlwmStaDtimTime,
+                 (unsigned long long)le64toh(cmd.sta.dtim_tsf), le32toh(cmd.sta.bi), itlwmStaDtimIntTU,
+                 le32toh(cmd.sta.assoc_id), le32toh(cmd.sta.assoc_beacon_arrive_time));
     }
     
     return iwx_send_cmd_pdu(sc, IWX_MAC_CONTEXT_CMD, 0, sizeof(cmd), &cmd);
@@ -24810,6 +25017,8 @@ iwx_rx_pkt(struct iwx_softc *sc, struct iwx_rx_data *data, struct mbuf_list *ml)
                 }
             }
         }
+        if (itlwmPsBoot)
+            itlwmCountNotif((uint16_t)code);
         switch (code) {
             case IWX_REPLY_RX_PHY_CMD:
                 iwx_rx_rx_phy_cmd(sc, pkt, data);
@@ -25377,6 +25586,8 @@ iwx_intr(OSObject *object, IOInterruptEventSource* sender, int count)
 {
 //    XYLog("Interrupt!!!\n");
     ItlIwx *that = (ItlIwx*)object;
+    if (itlwmPsBoot)
+        itlwmIntrs++;
     struct iwx_softc *sc = &that->com;
     int handled = 0;
     int r1, r2, rv = 0;
@@ -25531,6 +25742,8 @@ iwx_intr_msix(OSObject *object, IOInterruptEventSource* sender, int count)
 {
 //    XYLog("Interrupt!!!\n");
     ItlIwx *that = (ItlIwx*)object;
+    if (itlwmPsBoot)
+        itlwmIntrs++;
     struct iwx_softc *sc = &that->com;
     uint32_t inta_fh, inta_hw;
     int vector = 0;
@@ -27163,6 +27376,10 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
         int dummy;
         mccProbe = PE_parse_boot_argn("-itlmccprobe", &dummy, sizeof(dummy));
         itlwmPowerSave = PE_parse_boot_argn("-itlwmps", &dummy, sizeof(dummy));
+        itlwmPsBoot = itlwmPowerSave;
+        ic->ic_bcn_timing_only = itlwmPsBoot;
+        if (itlwmPsBoot)
+            itlwmPsSysctlSetup(this, getMainCommandGate());
         if (auto *root = IORegistryEntry::getRegistryRoot())
             root->setProperty("ItlwmPowerSave", itlwmPowerSave ? "enabled, not associated yet" : "off (no -itlwmps)");
         /*
