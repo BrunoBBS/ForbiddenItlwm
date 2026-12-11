@@ -8337,6 +8337,8 @@ static uint64_t awdlPeerLastHeardUS;
 static ItlAWDL::ObservedCounts awdlSeen;
 // -itlmccprobe: record what the firmware says about its regulatory domain. Read-only.
 static bool mccProbe;
+// -itlwmps (local patch): see iwx_power_build_cmd and the RX timestamp in iwx_rx_mpdu_mq. Set once at attach.
+static bool itlwmPowerSave;
 static CTimeout *mccProbeTimer;
 // RF-kill release poll. With AIRPORT_VTD, iwx_stop_device turns PCI bus mastering off, so the
 // MSI/MSI-X interrupt for the hardware RF-kill switch turning back OFF is never delivered: the
@@ -13661,12 +13663,26 @@ iwx_rx_mpdu_mq(struct iwx_softc *sc, mbuf_t m, void *pktdata,
         rate_n_flags = le32toh(desc->v3.rate_n_flags);
         chanidx = desc->v3.channel;
         device_timestamp = desc->v3.gp2_on_air_rise;
-        rxi.rxi_tstamp = (uint32_t)le64toh(desc->v3.tsf_on_air_rise);
+        /*
+         * -itlwmps (local patch): ni_rstamp only feeds the MAC context's dtim_time and
+         * assoc_beacon_arrive_time, which the firmware reads in its own GP2 clock (Linux:
+         * bss_conf.sync_device_ts = gp2_on_air_rise). The AP's TSF here makes a dozing station
+         * wake at the wrong time and miss the TIM, so frames for it wait until it transmits.
+         */
+        rxi.rxi_tstamp = itlwmPowerSave ? le32toh(device_timestamp) :
+            (uint32_t)le64toh(desc->v3.tsf_on_air_rise);
     } else {
         rate_n_flags = le32toh(desc->v1.rate_n_flags);
         chanidx = desc->v1.channel;
         device_timestamp = desc->v1.gp2_on_air_rise;
-        rxi.rxi_tstamp = (uint32_t)le64toh(desc->v1.tsf_on_air_rise);
+        /*
+         * -itlwmps (local patch): ni_rstamp only feeds the MAC context's dtim_time and
+         * assoc_beacon_arrive_time, which the firmware reads in its own GP2 clock (Linux:
+         * bss_conf.sync_device_ts = gp2_on_air_rise). The AP's TSF here makes a dozing station
+         * wake at the wrong time and miss the TIM, so frames for it wait until it transmits.
+         */
+        rxi.rxi_tstamp = itlwmPowerSave ? le32toh(device_timestamp) :
+            (uint32_t)le64toh(desc->v1.tsf_on_air_rise);
     }
     rxi.rxi_chan = chanidx;
     
@@ -16379,6 +16395,19 @@ iwx_power_build_cmd(struct iwx_softc *sc, struct iwx_node *in,
     
     if (ic->ic_opmode != IEEE80211_M_MONITOR)
         cmd->flags = htole16(IWX_POWER_FLAGS_POWER_SAVE_ENA_MSK);
+
+    /*
+     * -itlwmps (local patch): 802.11 power save for the station, as Linux iwlmvm does for a lone
+     * BSS client in its default (balanced) scheme: POWER_MANAGEMENT_ENA plus 100 ms RX/TX data
+     * timeouts, no DTIM skipping, no uAPSD. The firmware then dozes between beacons and wakes for
+     * the DTIM. Without the flag nothing changes (constant-awake mode, as OpenBSD's iwx). It
+     * ignores AWDL: the AirDrop listener may miss frames while the station dozes.
+     */
+    if (itlwmPowerSave && ic->ic_opmode == IEEE80211_M_STA) {
+        cmd->flags |= htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK);
+        cmd->rx_data_timeout = htole32(IWX_DEFAULT_PS_RX_DATA_TIMEOUT);
+        cmd->tx_data_timeout = htole32(IWX_DEFAULT_PS_TX_DATA_TIMEOUT);
+    }
 }
 
 int ItlIwx::
@@ -16399,6 +16428,16 @@ iwx_power_mac_update_mode(struct iwx_softc *sc, struct iwx_node *in)
     
     ba_enable = !!(cmd.flags &
                    htole16(IWX_POWER_FLAGS_POWER_MANAGEMENT_ENA_MSK));
+    {
+        char ps[120];
+        snprintf(ps, sizeof(ps), "%s flags=0x%04x rx_to=%u tx_to=%u keepalive=%u dtim=%u bi=%u",
+                 ba_enable ? "on" : (itlwmPowerSave ? "requested-but-off" : "off"),
+                 le16toh(cmd.flags), le32toh(cmd.rx_data_timeout), le32toh(cmd.tx_data_timeout),
+                 le16toh(cmd.keep_alive_seconds), in->in_ni.ni_dtimperiod, in->in_ni.ni_intval);
+        if (auto *root = IORegistryEntry::getRegistryRoot())
+            root->setProperty("ItlwmPowerSave", ps);
+        XYLog("%s: %s\n", __FUNCTION__, ps);
+    }
     return iwx_update_beacon_abort(sc, in, ba_enable);
 }
 
@@ -27123,6 +27162,9 @@ iwx_attach(struct iwx_softc *sc, struct pci_attach_args *pa)
     {
         int dummy;
         mccProbe = PE_parse_boot_argn("-itlmccprobe", &dummy, sizeof(dummy));
+        itlwmPowerSave = PE_parse_boot_argn("-itlwmps", &dummy, sizeof(dummy));
+        if (auto *root = IORegistryEntry::getRegistryRoot())
+            root->setProperty("ItlwmPowerSave", itlwmPowerSave ? "enabled, not associated yet" : "off (no -itlwmps)");
         /*
          * WPA3-Personal (SAE) is opt-in: it changes the RSN IE we advertise
          * (MFP capability and the RSNXE element) and switches the handshake
